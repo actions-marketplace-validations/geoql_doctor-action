@@ -7,7 +7,7 @@
 
 ## What is this?
 
-A GitHub Action that runs [`@geoql/vue-doctor`](https://www.npmjs.com/package/@geoql/vue-doctor) or [`@geoql/nuxt-doctor`](https://www.npmjs.com/package/@geoql/nuxt-doctor) against your codebase. It surfaces a 0-100 quality score, structured findings, and a SARIF report for GitHub Code Scanning, and can push results to your [the-doctor.report](https://app.the-doctor.report) dashboard. It audits Vue 3 and Nuxt 4 code for AI-generated anti-patterns, reactivity traps, performance issues, and correctness mistakes. It does not scaffold or rewrite. It critiques.
+A GitHub Action that runs [`@geoql/vue-doctor`](https://www.npmjs.com/package/@geoql/vue-doctor) or [`@geoql/nuxt-doctor`](https://www.npmjs.com/package/@geoql/nuxt-doctor) against your codebase. It surfaces a 0-100 quality score, structured findings, and a SARIF report for GitHub Code Scanning, and can push results to your [the-doctor.report](https://app.the-doctor.report) dashboard. It audits Vue 3 and Nuxt 4/5 code for AI-generated anti-patterns, reactivity traps, performance issues, and correctness mistakes. It does not scaffold or rewrite. It critiques.
 
 Listed on the Marketplace as [doctor-vue-nuxt-code-audit](https://github.com/marketplace/actions/doctor-vue-nuxt-code-audit).
 
@@ -32,7 +32,7 @@ Listed on the Marketplace as [doctor-vue-nuxt-code-audit](https://github.com/mar
     fail-on: warn
 ```
 
-### Nuxt 4 project
+### Nuxt 4 or 5 project
 
 ```yaml
 - uses: geoql/doctor-action@v2
