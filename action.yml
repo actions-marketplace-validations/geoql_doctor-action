@@ -23,10 +23,30 @@ inputs:
     description: 'Exit non-zero on this severity or worse: error | warn | none.'
     required: false
     default: 'error'
+  version:
+    description: "@geoql/<framework>-doctor version or range to run. The default 'latest' uses the project's own installed doctor (via its package manager) when present, else the range declared in package.json, else the latest published version. Any other value always overrides."
+    required: false
+    default: 'latest'
+  scope:
+    description: "How much of a pull request to report (the CLI --scope): full (everything, the default) | files (all findings in changed files) | changed (only findings the PR introduced) | lines (findings on changed lines) | contextual (changed lines plus findings in edited elements, functions, components, or files). Non-full scopes compare the PR head with its base and apply to pull_request events only; other events scan the full project. Needs vue-doctor 1.8.0 / nuxt-doctor 1.9.0 or later."
+    required: false
+    default: 'full'
   diff:
-    description: "Only report findings in files changed vs HEAD. Set to 'true' to enable."
+    description: "Deprecated: use scope: files. Only report findings in changed files. On pull requests the changed set is the PR head vs its base; elsewhere it is changes vs HEAD. Set to 'true' to enable. Ignored when scope is not full."
     required: false
     default: 'false'
+  baseline:
+    description: 'Path (relative to working-directory) to a saved JSON report. Only findings that are new relative to it are reported and gated; the score still covers every finding. Needs vue-doctor 1.8.0 / nuxt-doctor 1.9.0 or later.'
+    required: false
+    default: ''
+  save-baseline:
+    description: "Path (relative to working-directory) to copy this run's JSON report to, so a later step can upload it as an artifact or cache and later runs can pass it as baseline. Use it on a full-scope run without baseline."
+    required: false
+    default: ''
+  warning-exit-code:
+    description: 'Exit with this code (2-255) when the gate finds warnings but no errors, so a job can tell "passed with warnings" apart. Ignored with fail-on: none. Needs vue-doctor 1.8.0 / nuxt-doctor 1.9.0 or later.'
+    required: false
+    default: ''
   pr-comment:
     description: "Emit a Markdown PR comment. Set to 'true' to enable."
     required: false
@@ -36,9 +56,13 @@ inputs:
     required: false
     default: '.'
   api-key:
-    description: 'the-doctor.report API key (doc_…). When set, the score and findings are pushed to your dashboard. Pass via secrets, never inline.'
+    description: 'the-doctor.report API key (doc_…). When set, the score and findings are pushed to your dashboard. Pass via secrets, never inline. Optional with keyless push (see push).'
     required: false
     default: ''
+  push:
+    description: "Push to the-doctor.report: auto | true | false. auto pushes when api-key is set, or when the job has permissions: id-token: write AND the dashboard confirms the repository is installed and connected in the the-doctor.report GitHub App (a preflight that sends no findings). true always passes --push, so the CLI explains a missing credential. false never pushes."
+    required: false
+    default: 'auto'
   project:
     description: 'Project slug for the-doctor.report dashboard. Defaults to the GitHub owner/repo.'
     required: false
@@ -52,21 +76,50 @@ inputs:
     required: false
     default: 'https://app.the-doctor.report/api/v1/findings'
   token:
-    description: 'GitHub token used to post PR review comments and the sticky summary. Needs pull-requests: write. Defaults to the workflow token.'
+    description: 'GitHub token used to post PR review comments, the sticky summary and the commit status. Needs pull-requests: write (comments) and statuses: write (commit-status). Defaults to the workflow token.'
     required: false
     default: ${{ github.token }}
   comment-mode:
     description: 'What to post on a PR when pr-comment is enabled: summary (sticky comment only) | review (inline comments only) | both.'
     required: false
     default: 'both'
+  comment-on-clean:
+    description: "When pr-comment is enabled, whether to create a summary comment when the scan finds no issues. Set to 'false' to only comment when there is something to fix. An existing summary comment is still updated."
+    required: false
+    default: 'true'
+  commit-status:
+    description: "Post a commit status named doctor/<framework> (plus :<working-directory> for a non-root project) with the gate result and the score. Covers pushes to the default branch, where no PR comment is posted. Set to 'true' to enable. The token needs statuses: write. Skipped on non-PR events when the keyless push returns a queued the-doctor.report check run with the same name; still posted on pull requests, where the server may skip that check run."
+    required: false
+    default: 'false'
 
 outputs:
   score:
     description: 'The integer quality score (0-100) reported by the doctor.'
-    value: ${{ steps.doctor.outputs.score }}
+    value: ${{ steps.summary.outputs.score }}
   findings-count:
     description: 'The total number of diagnostics reported by the doctor.'
-    value: ${{ steps.doctor.outputs.findings-count }}
+    value: ${{ steps.summary.outputs.findings-count }}
+  error-count:
+    description: 'The number of error-severity diagnostics in the report.'
+    value: ${{ steps.summary.outputs.error-count }}
+  warning-count:
+    description: 'The number of warn-severity diagnostics.'
+    value: ${{ steps.summary.outputs.warning-count }}
+  info-count:
+    description: 'The number of info-severity diagnostics.'
+    value: ${{ steps.summary.outputs.info-count }}
+  affected-files:
+    description: 'The number of distinct files with at least one diagnostic.'
+    value: ${{ steps.summary.outputs.affected-files }}
+  new-count:
+    description: 'Findings that are new relative to the baseline or the PR base (with baseline or scope: changed). Empty otherwise.'
+    value: ${{ steps.summary.outputs.new-count }}
+  fixed-count:
+    description: 'Baseline / PR-base findings that no longer occur (with baseline or scope: changed). Empty otherwise.'
+    value: ${{ steps.summary.outputs.fixed-count }}
+  exit-code:
+    description: 'The exit code of the doctor run (0 pass, 1 gate failed, 2 crash or bad input, or the warning-exit-code).'
+    value: ${{ steps.doctor.outputs.gate-code }}
 
 runs:
   using: composite
@@ -84,30 +137,89 @@ runs:
     - name: Setup Node.js
       uses: actions/setup-node@v7
       with:
-        node-version: '24'
+        node-version: '26'
+
+    # Pick the doctor to run: the project's own installed copy (default), the
+    # range its package.json declares, an explicit `version`, or latest.
+    # Registry picks are resolved to a concrete version for the cache key.
+    - name: Resolve doctor version
+      id: resolve
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_FRAMEWORK: ${{ inputs.framework }}
+        INPUT_VERSION: ${{ inputs.version }}
+      run: node "$GITHUB_ACTION_PATH/scripts/resolve-doctor.mjs" "$INPUT_FRAMEWORK" "$INPUT_VERSION"
+
+    # Exact-version key, no restore-keys: a partial/older restore could carry a
+    # mismatched native oxlint binding. Restore + explicit save (below) so a
+    # failing gate, which fails the job by design, still saves the toolchain.
+    - name: Restore doctor toolchain cache
+      id: toolchain-cache
+      if: steps.resolve.outputs.mode == 'registry'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/geoql-doctor-toolchain
+        key: geoql-doctor-${{ inputs.framework }}-${{ steps.resolve.outputs.resolved }}-node26-${{ runner.os }}-${{ runner.arch }}
 
     - name: Install doctor
+      if: steps.resolve.outputs.mode == 'registry'
       shell: bash
       env:
         INPUT_FRAMEWORK: ${{ inputs.framework }}
+        RESOLVED: ${{ steps.resolve.outputs.resolved }}
+        TOOLCHAIN_DIR: ${{ runner.temp }}/geoql-doctor-toolchain
       run: |
-        # Resolve the exact version from the registry HTTP API (no client-side
-        # dist-tag cache) then install with `npm i -g`, NOT `pnpm add -g`. pnpm's
-        # global-add path both caches the `latest` dist-tag (resolving stale
-        # versions long after publish) and crashes on a consumer repo's
-        # minimumReleaseAge policy (ERR_PNPM_RESOLUTION_POLICY_VIOLATIONS_UNHANDLED).
-        # npm has neither problem and its global bin is already on PATH via setup-node.
-        pkg="@geoql/${INPUT_FRAMEWORK}-doctor"
-        version=$(curl -fsSL "https://registry.npmjs.org/${pkg}/latest" | jq -r '.version')
-        if [ -z "$version" ] || [ "$version" = "null" ]; then
-          echo "::error::Could not resolve latest version of ${pkg} from the npm registry."
+        # npm into a dedicated prefix, NOT `pnpm add -g`: pnpm's global add
+        # caches dist-tags and trips a consumer repo's minimumReleaseAge policy.
+        # Installing from inside the prefix keeps the consumer's .npmrc out of it.
+        bin="$TOOLCHAIN_DIR/node_modules/.bin/${INPUT_FRAMEWORK}-doctor"
+        if "$bin" --version >/dev/null 2>&1; then
+          echo "Using cached @geoql/${INPUT_FRAMEWORK}-doctor@${RESOLVED}"
+          exit 0
+        fi
+        rm -rf "$TOOLCHAIN_DIR"
+        mkdir -p "$TOOLCHAIN_DIR"
+        cd "$TOOLCHAIN_DIR" || exit 1
+        npm install --prefix "$TOOLCHAIN_DIR" --no-save --no-audit --no-fund "@geoql/${INPUT_FRAMEWORK}-doctor@${RESOLVED}"
+        # npm treats optional-dependency failures as non-fatal, so prove the bin
+        # runs before it can be cached under the immutable version key.
+        if ! "$bin" --version >/dev/null 2>&1; then
+          rm -rf "$TOOLCHAIN_DIR"
+          echo "::error::@geoql/${INPUT_FRAMEWORK}-doctor@${RESOLVED} installed but does not run."
           exit 1
         fi
-        echo "Resolved ${pkg}@${version}"
-        npm install -g "${pkg}@${version}"
 
-    - name: Run doctor
-      id: doctor
+    - name: Save doctor toolchain cache
+      if: steps.resolve.outputs.mode == 'registry' && steps.toolchain-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.temp }}/geoql-doctor-toolchain
+        key: geoql-doctor-${{ inputs.framework }}-${{ steps.resolve.outputs.resolved }}-node26-${{ runner.os }}-${{ runner.arch }}
+
+    # PR diff base: compare the PR head against its base, not the synthetic
+    # merge ref against the merge base (which folds in base-branch drift).
+    # A non-full scope makes the CLI compute merge-base(base, HEAD), so the
+    # script deepens a shallow checkout until that resolves.
+    - name: Resolve PR diff base
+      id: diff-base
+      if: (inputs.diff == 'true' || (inputs.scope != 'full' && inputs.scope != '')) && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        INPUT_SCOPE: ${{ inputs.scope }}
+      run: |
+        mode=merge-base
+        scope=$(printf '%s' "$INPUT_SCOPE" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+        if [ -z "$scope" ] || [ "$scope" = "full" ]; then mode=files; fi
+        node "$GITHUB_ACTION_PATH/scripts/diff-base.mjs" "$BASE_SHA" "$HEAD_SHA" "$mode"
+
+    # Map inputs to CLI flags and fail fast on bad values or a CLI too old
+    # for scope / baseline / warning-exit-code.
+    - name: Plan doctor arguments
+      id: plan
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
@@ -115,27 +227,130 @@ runs:
         INPUT_PRESET: ${{ inputs.preset }}
         INPUT_THRESHOLD: ${{ inputs.threshold }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SCOPE: ${{ inputs.scope }}
         INPUT_DIFF: ${{ inputs.diff }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_WARNING_EXIT_CODE: ${{ inputs.warning-exit-code }}
+        EVENT_NAME: ${{ github.event_name }}
+        DIFF_REF: ${{ steps.diff-base.outputs.ref }}
+        RESOLVED_VERSION: ${{ steps.resolve.outputs.resolved }}
+        ARGS_FILE: ${{ runner.temp }}/geoql-doctor-args
+      run: node "$GITHUB_ACTION_PATH/scripts/doctor-args.mjs" "$ARGS_FILE"
+
+    # Pick the push credential: the api-key, else a GitHub OIDC token when the
+    # job has id-token: write. GitHub sets ACTIONS_ID_TOKEN_REQUEST_* only then.
+    - name: Plan push
+      id: push-plan
+      shell: bash
+      env:
+        INPUT_PUSH: ${{ inputs.push }}
         INPUT_PUSH_MODE: ${{ inputs.push-mode }}
         INPUT_PUSH_URL: ${{ inputs.push-url }}
         INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_FRAMEWORK: ${{ inputs.framework }}
+        RESOLVED_VERSION: ${{ steps.resolve.outputs.resolved }}
+      run: node "$GITHUB_ACTION_PATH/scripts/push-plan.mjs"
+
+    # push: auto + OIDC: id-token: write alone is not consent (a job may have it
+    # for cloud deploys). Ask the server, with a fresh token and no body, whether
+    # the repository is in a linked GitHub App installation. Not eligible ->
+    # push=false and one notice; the job result does not change.
+    - name: Check push eligibility
+      id: eligibility
+      if: steps.push-plan.outputs.preflight == 'true'
+      uses: actions/github-script@v9
+      env:
+        AUDIENCE: ${{ steps.push-plan.outputs.audience }}
+        PUSH_URL: ${{ inputs.push-url }}
+        ACTION_PATH: ${{ github.action_path }}
+      with:
+        script: |
+          const { pathToFileURL } = require('node:url');
+          const path = require('node:path');
+          const modUrl = pathToFileURL(
+            path.join(process.env.ACTION_PATH, 'scripts', 'push-eligibility.mjs'),
+          ).href;
+          const { run } = await import(modUrl);
+          await run({ core, pushUrl: process.env.PUSH_URL, audience: process.env.AUDIENCE });
+
+    # CLIs without keyless push: fetch the OIDC token here, as late as
+    # possible (it is short-lived), and pass it on the api-key path.
+    - name: Request OIDC token for an older CLI
+      id: oidc-legacy
+      if: steps.push-plan.outputs.auth == 'oidc-legacy' && steps.eligibility.outputs.push != 'false'
+      uses: actions/github-script@v9
+      env:
+        AUDIENCE: ${{ steps.push-plan.outputs.audience }}
+      with:
+        script: |
+          const token = await core.getIDToken(process.env.AUDIENCE);
+          core.setSecret(token);
+          core.setOutput('token', token);
+
+    - name: Run doctor
+      id: doctor
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_FRAMEWORK: ${{ inputs.framework }}
+        INPUT_PUSH_MODE: ${{ inputs.push-mode }}
+        INPUT_PUSH_URL: ${{ inputs.push-url }}
+        INPUT_API_KEY: ${{ inputs.api-key }}
+        # CLIs >= the DOCTOR_API_KEY release read the key from here; --api-key
+        # is added below only for older CLIs (KEY_ARGV).
+        DOCTOR_API_KEY: ${{ inputs.api-key }}
+        # Fail closed: with a preflight, push only on an explicit eligible answer.
+        PUSH: ${{ steps.push-plan.outputs.preflight == 'true' && (steps.eligibility.outputs.push == 'true' && 'true' || 'false') || steps.push-plan.outputs.push }}
+        # true only for a CLI that predates DOCTOR_API_KEY (argv shows in ps).
+        KEY_ARGV: ${{ steps.push-plan.outputs.key-argv }}
+        PUSH_AUTH: ${{ steps.push-plan.outputs.auth }}
+        OIDC_TOKEN: ${{ steps.oidc-legacy.outputs.token }}
+        # The CLI push reads the PR number from here; empty outside PRs.
+        GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
         INPUT_PROJECT: ${{ inputs.project }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        ARGS_FILE: ${{ runner.temp }}/geoql-doctor-args
+        RUN_MODE: ${{ steps.resolve.outputs.mode }}
+        PACKAGE_MANAGER: ${{ steps.resolve.outputs.package-manager }}
+        TOOLCHAIN_DIR: ${{ runner.temp }}/geoql-doctor-toolchain
+        SINGLE_RUN: ${{ steps.plan.outputs.single-run }}
       run: |
         bin="${INPUT_FRAMEWORK}-doctor"
-        args=(--preset "$INPUT_PRESET" --threshold "$INPUT_THRESHOLD" --fail-on "$INPUT_FAIL_ON")
-        if [ "$INPUT_DIFF" = "true" ]; then
-          args+=(--diff)
-        fi
+        doctor() {
+          if [ "$RUN_MODE" = "project" ]; then
+            case "$PACKAGE_MANAGER" in
+              pnpm) pnpm exec "$bin" "$@" ;;
+              yarn) yarn run "$bin" "$@" ;;
+              bun) bun run "$bin" "$@" ;;
+              *) npm exec --no -- "$bin" "$@" ;;
+            esac
+          else
+            "$TOOLCHAIN_DIR/node_modules/.bin/$bin" "$@"
+          fi
+        }
+
+        # One arg per line; a read loop, since macOS runners ship bash 3.2 (no mapfile).
+        args=()
+        while IFS= read -r line; do args+=("$line"); done < "$ARGS_FILE"
 
         # v2 push mode: the CLI handles the privacy-stripped findings push
         # internally (rule IDs, severities, locations, message templates — never
-        # source code or file contents). Only added when push-mode is "full" AND
-        # an api-key is set; the legacy "score" mode keeps the curl-based step
-        # below and the CLI does no network I/O.
+        # source code or file contents). The Plan push step decides: push-mode
+        # "full" plus an api-key or a GitHub OIDC token (id-token: write). With
+        # auth "oidc" the CLI fetches the token itself right before the POST.
+        # The legacy "score" mode keeps the curl-based step below.
         push_args=()
-        if [ "$INPUT_PUSH_MODE" = "full" ] && [ -n "$INPUT_API_KEY" ]; then
-          push_args+=(--push --push-url "$INPUT_PUSH_URL" --api-key "$INPUT_API_KEY" --push-project "$INPUT_PROJECT")
+        if [ "$PUSH" = "true" ]; then
+          push_args+=(--push --push-url "$INPUT_PUSH_URL" --push-project "$INPUT_PROJECT")
+          # The credential travels in DOCTOR_API_KEY (env). --api-key on argv only
+          # for a CLI that predates DOCTOR_API_KEY (R2-L10).
+          case "$PUSH_AUTH" in
+            api-key) if [ "$KEY_ARGV" = "true" ]; then push_args+=(--api-key "$INPUT_API_KEY"); fi ;;
+            oidc-legacy)
+              export DOCTOR_API_KEY="$OIDC_TOKEN"
+              if [ "$KEY_ARGV" = "true" ]; then push_args+=(--api-key "$OIDC_TOKEN"); fi
+              ;;
+          esac
           # Monorepo: a non-root working-directory becomes the workspace tag so
           # multiple apps in one repo keep separate score series per project.
           if [ -n "$INPUT_WORKING_DIRECTORY" ] && [ "$INPUT_WORKING_DIRECTORY" != "." ]; then
@@ -143,25 +358,51 @@ runs:
           fi
         fi
 
-        # Run the audit once to JSON (drives outputs + the gate exit code), then
-        # emit SARIF from the same args for Code Scanning. set +e lets us capture
-        # the gate exit code instead of letting `set -e` abort the step.
+        # JSON drives the outputs + the gate exit code; SARIF feeds Code Scanning.
+        # A CLI with --sarif-output writes both from one audit. Older CLIs run a
+        # second, SARIF-only audit. set +e lets us capture the gate exit code
+        # instead of letting `set -e` abort the step.
         set +e
-        "$bin" "${args[@]}" "${push_args[@]}" --format json --output doctor-report.json
-        code=$?
-        # SARIF re-run must NOT carry the push args or every CI run double-posts
-        # the same score/findings to the dashboard.
-        "$bin" "${args[@]}" --format sarif --output doctor.sarif
+        if [ "$SINGLE_RUN" = "true" ]; then
+          doctor "${args[@]}" "${push_args[@]}" --format json --output doctor-report.json --sarif-output doctor.sarif
+          code=$?
+        else
+          doctor "${args[@]}" "${push_args[@]}" --format json --output doctor-report.json
+          code=$?
+          # SARIF re-run must NOT carry the push args or every CI run double-posts
+          # the same score/findings to the dashboard.
+          doctor "${args[@]}" --format sarif --output doctor.sarif
+        fi
         set -e
 
-        score=$(jq -r '.score.value' doctor-report.json)
-        findings=$(jq -r '.diagnostics | length' doctor-report.json)
+        echo "gate-code=$code" >> "$GITHUB_OUTPUT"
 
-        {
-          echo "score=$score"
-          echo "findings-count=$findings"
-          echo "gate-code=$code"
-        } >> "$GITHUB_OUTPUT"
+    - name: Save baseline report
+      if: always() && inputs.save-baseline != '' && steps.doctor.outcome == 'success'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        SAVE_PATH: ${{ inputs.save-baseline }}
+      run: |
+        if [ ! -s doctor-report.json ]; then
+          echo "::warning::No doctor report to save as a baseline."
+          exit 0
+        fi
+        # A scoped, baseline-compared, or partial report is rejected by --baseline.
+        if ! jq -e '(.scope // null) == null and (.baseline // null) == null and (.incomplete // false) == false' doctor-report.json >/dev/null; then
+          echo "::warning::This report is scoped, baseline-compared, or incomplete, so it cannot be used as a baseline. Save it from a full-scope run without baseline."
+        fi
+        mkdir -p "$(dirname -- "$SAVE_PATH")"
+        cp doctor-report.json "$SAVE_PATH"
+        echo "Saved the doctor report to $SAVE_PATH"
+
+    # Outputs (score + counts) and the job step summary, every run.
+    - name: Summarize
+      id: summary
+      if: always() && steps.doctor.outcome != 'skipped'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: node "$GITHUB_ACTION_PATH/scripts/report-summary.mjs" doctor-report.json
 
     - name: Push score to the-doctor.report
       if: inputs.api-key != '' && inputs.push-mode != 'full'
@@ -199,11 +440,16 @@ runs:
           }
           + (if $prNumber != "" then { prNumber: ($prNumber | tonumber) } else {} end)')
 
+        # The key goes in a 0600 header file, not on curl's argv (R2-L10).
+        header_file=$(mktemp)
+        chmod 600 "$header_file"
+        printf 'x-api-key: %s\n' "$INPUT_API_KEY" > "$header_file"
         status=$(curl -sS -o /tmp/doctor-push.json -w '%{http_code}' \
           -X POST 'https://app.the-doctor.report/api/v1/score' \
           -H 'content-type: application/json' \
-          -H "x-api-key: $INPUT_API_KEY" \
+          -H @"$header_file" \
           --data "$payload")
+        rm -f "$header_file"
 
         if [ "$status" -ge 200 ] && [ "$status" -lt 300 ]; then
           echo "::notice::Pushed score $score to the-doctor.report (project: $INPUT_PROJECT)."
@@ -224,7 +470,9 @@ runs:
       env:
         REPORT_PATH: ${{ inputs.working-directory }}/doctor-report.json
         COMMENT_MODE: ${{ inputs.comment-mode }}
+        COMMENT_ON_CLEAN: ${{ inputs.comment-on-clean }}
         WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        FRAMEWORK: ${{ inputs.framework }}
         ACTION_PATH: ${{ github.action_path }}
       with:
         github-token: ${{ inputs.token }}
@@ -254,6 +502,51 @@ runs:
             report,
             mode: process.env.COMMENT_MODE || 'both',
             workingDirectory: process.env.WORKING_DIRECTORY || '.',
+            framework: process.env.FRAMEWORK,
+            commentOnClean: process.env.COMMENT_ON_CLEAN !== 'false',
+          });
+
+    # Commit status: the gate result + score on the commit itself, so a push
+    # to the default branch (no PR comment) still gets a signal. Reads the
+    # report from disk; no event text is interpolated into the script.
+    - name: Post commit status
+      if: ${{ always() && inputs.commit-status == 'true' && steps.doctor.outcome != 'skipped' && inputs.token != '' }}
+      uses: actions/github-script@v9
+      env:
+        REPORT_PATH: ${{ inputs.working-directory }}/doctor-report.json
+        GATE_CODE: ${{ steps.doctor.outputs.gate-code }}
+        WARNING_EXIT_CODE: ${{ inputs.warning-exit-code }}
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        FRAMEWORK: ${{ inputs.framework }}
+        ACTION_PATH: ${{ github.action_path }}
+      with:
+        github-token: ${{ inputs.token }}
+        script: |
+          const { readFileSync } = require('node:fs');
+          const { pathToFileURL } = require('node:url');
+          const path = require('node:path');
+
+          let report = null;
+          try {
+            report = JSON.parse(readFileSync(process.env.REPORT_PATH, 'utf8'));
+          } catch {
+            report = null;
+          }
+
+          const modUrl = pathToFileURL(
+            path.join(process.env.ACTION_PATH, 'scripts', 'commit-status.mjs'),
+          ).href;
+          const { run } = await import(modUrl);
+
+          await run({
+            github,
+            context,
+            core,
+            report,
+            gateCode: process.env.GATE_CODE || '',
+            warningExitCode: process.env.WARNING_EXIT_CODE || '',
+            framework: process.env.FRAMEWORK,
+            workingDirectory: process.env.WORKING_DIRECTORY || '.',
           });
 
     # Gate LAST so the score push + PR comment always run first, even on a
@@ -263,8 +556,13 @@ runs:
       shell: bash
       env:
         GATE_CODE: ${{ steps.doctor.outputs.gate-code }}
+        WARNING_EXIT_CODE: ${{ inputs.warning-exit-code }}
       run: |
         if [ -n "$GATE_CODE" ] && [ "$GATE_CODE" -ne 0 ]; then
-          echo "::error::doctor gate failed (exit $GATE_CODE): score below threshold or fail-on severity hit."
+          if [ -n "$WARNING_EXIT_CODE" ] && [ "$GATE_CODE" = "$WARNING_EXIT_CODE" ]; then
+            echo "::error::doctor found warnings (exit $GATE_CODE, warning-exit-code)."
+          else
+            echo "::error::doctor gate failed (exit $GATE_CODE): score below threshold or fail-on severity hit."
+          fi
           exit "$GATE_CODE"
         fi
